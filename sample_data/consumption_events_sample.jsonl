@@ -1,0 +1,5 @@
+{"event_id": "CE-2026-0001", "order_id": "004201", "sku_code": "008412", "event_type": "REPORT", "source_type": "ORIGINAL_PACK", "quantity": 1, "used": true, "voucher_aligned": true}
+{"event_id": "CE-2026-0002", "order_id": "004201", "sku_code": "008415", "event_type": "REPORT", "source_type": "ADD_ON_REQUISITION", "quantity": 2, "used": true, "voucher_aligned": false}
+{"event_id": "CE-2026-0003", "order_id": "004201", "sku_code": "008420", "event_type": "REPORT", "source_type": "ORIGINAL_PACK", "quantity": 1, "used": true, "voucher_aligned": false}
+{"event_id": "CE-2026-0004", "order_id": "004202", "sku_code": "001204", "event_type": "REPORT", "source_type": "ORIGINAL_PACK", "quantity": 1, "used": true, "voucher_aligned": true}
+{"event_id": "CE-2026-0005", "order_id": "004203", "sku_code": "005301", "event_type": "REPORT", "source_type": "ORIGINAL_PACK", "quantity": 4, "used": true, "voucher_aligned": true}

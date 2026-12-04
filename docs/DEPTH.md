@@ -15,6 +15,7 @@
 | M5 | `license_ban_enforcer` | 注册证停售显式优先级裁决、冲突明细记录、左闭右开生效窗重叠检测与效期校验 | `src/surgical_kit_recall/license_ban_enforcer/service.py` | `tests/test_license_ban_enforcer.py` |
 | M6 | `kit_rank_fuser` | 三路异构 RRF+分位数融合、停售硬拦截、温度缩放校准与 OOD 显式拒识 | `src/surgical_kit_recall/kit_rank_fuser/service.py` | `tests/test_kit_rank_fuser.py` |
 | M7 | `sterile_dispatch_log` | 绑定停售快照哈希的 SQLite WAL 无菌配包台账、原子 JSON 凭证导出与防篡改核验 | `src/surgical_kit_recall/sterile_dispatch_log/service.py` | `tests/test_sterile_dispatch_log.py` |
+| M8 | `consumption_feedback` | 推荐顺位固化、术后耗用回传裁决、凭证补齐再准入、不可变历史版本与批次版本钉选 | `src/surgical_kit_recall/consumption_feedback/service.py` | `tests/test_consumption_feedback.py` |
 
 ## 工程风险点（TRAP）映射
 
@@ -28,6 +29,11 @@
 | TRAP-50 | 异构通道尺度失衡与历史位置偏差 | `_rank_based_channel_scores` 采用 RRF 与分位数秩融合保证 1000 倍尺度不变；M4 同步使用 IPS 权重纠偏位置展示偏差 | `src/surgical_kit_recall/kit_rank_fuser/service.py:115` | `tests/test_kit_rank_fuser.py::TestKitRankFuser::test_trap50_scaling_single_channel_by_1000x_preserves_fused_ranking` |
 | TRAP-53 | 批推理填充污染导致样本间串扰 | `_infer_single_masked` 与 `recall_batch` 采用显式有效长度掩码截断填充槽位，保证单条与混长 batch=8 输出误差低于 `1e-9` | `src/surgical_kit_recall/case_history_recall/service.py:115` | `tests/test_case_history_recall.py::TestCaseHistoryRecall::test_trap53_batch_invariance_single_vs_mixed_length_batch_eight` |
 | TRAP-54 | 图谱拓扑环依赖与过期缓存命中 | `validate_stage_dag` 基于 Kahn 算法拒绝环状阶段依赖；缓存键纳入 `ban_snapshot_hash` 与图超参哈希，变更即时失效 | `src/surgical_kit_recall/tray_compat_graph/service.py:20` | `tests/test_tray_compat_graph.py::TestTrayCompatGraph::test_trap54_ban_snapshot_change_invalidates_stale_graph_cache` |
+| TRAP-61 | 已确认耗用被迟到旧记录覆盖 | 单据确认后对既有耗材行的 `REPORT` 抛 `ORDER_CONSUMPTION_CONFIRMED`；更正强制携带 `expected_revision` 做乐观并发校验，旧修订在 `consumption_lines` 全量保留 | `src/surgical_kit_recall/consumption_feedback/service.py:438` | `tests/test_consumption_feedback.py::TestConsumptionFeedbackService::test_confirmed_order_blocks_late_report_on_existing_line_but_allows_new_line` |
+| TRAP-62 | 排台批次与耗用补报并发导致同批历史口径漂移 | `pin_batch` 在批次开始钉选不可变历史版本，批次内单据快照与引擎全部绑定该版本；新版本仅对后续批次可见 | `src/surgical_kit_recall/consumption_feedback/service.py:206` | `tests/test_consumption_feedback.py::TestConsumptionFeedbackService::test_batch_pin_keeps_one_history_version_even_when_consumption_arrives_mid_batch` |
+| TRAP-63 | 加领件先签耗用但凭证未对齐的准入裁定 | `adjudicate_recall_eligibility` 区分来源/凭证/展示三态：展示过的加领件临时准入，未展示加领件与未对齐原发包挂起，凭证补齐事件再裁决准入 | `src/surgical_kit_recall/consumption_feedback/service.py:61` | `tests/test_consumption_feedback.py::TestAdjudicationRules` |
+| TRAP-64 | 未展示耗材被误计为推荐命中 | 命中判定要求 `was_displayed AND ADMITTED`；未展示耗材以合成位次进入共现学习但永不计命中，命中率分母仅含展示过的准入行 | `src/surgical_kit_recall/consumption_feedback/service.py:491` | `tests/test_consumption_feedback.py::TestConsumptionFeedbackService::test_voucher_alignment_admits_held_line_without_recommendation_hit` |
+| TRAP-65 | 历史就地改写导致旧批次无法复现 | `history_versions` 以 append-only 全量快照 + `version_hash` 存储，准入集合变化即落新版本，任意旧版本可独立重建 M4 召回引擎 | `src/surgical_kit_recall/consumption_feedback/service.py:171` | `tests/test_consumption_feedback.py::TestConsumptionFeedbackService::test_versions_are_immutable_and_old_engine_still_rebuildable` |
 
 ## 端到端与运维验证
 

@@ -8,6 +8,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
+from surgical_kit_recall.consumption_feedback import (
+    OrderConsumptionConfirmedError,
+    RecommendationSnapshotMissingError,
+    StaleRevisionConflict,
+    UnknownConsumptionLineError,
+)
 from surgical_kit_recall.dispatch_workflow import SurgicalKitWorkflow
 
 ENDPOINTS_SPEC: tuple[dict[str, str], ...] = (
@@ -17,6 +23,18 @@ ENDPOINTS_SPEC: tuple[dict[str, str], ...] = (
     {"method": "POST", "path": "/v1/bans", "desc": "发布新版注册证停售黑名单规则集"},
     {"method": "POST", "path": "/v1/dispatch", "desc": "单条或批量手术申请单接单、多路召回、停售拦截与配包留痕"},
     {"method": "GET", "path": "/v1/ledger", "desc": "查询历史无菌配包台账与原子 JSON 凭证完整性审计"},
+    {"method": "POST", "path": "/v1/consumption", "desc": "术后耗用回传/更正（含加领件与凭证对齐状态），返回召回准入裁决与历史版本"},
+    {"method": "POST", "path": "/v1/consumption/align-vouchers", "desc": "原发包/加领件凭证补齐，重新裁决挂起耗用行并推进历史版本"},
+    {"method": "GET", "path": "/v1/consumption", "desc": "查询耗用行最新态、事件流水、不可变历史版本链与推荐命中指标"},
+    {"method": "GET", "path": "/v1/history-versions", "desc": "列出闭环历史版本链及各版本案例数与内容哈希"},
+)
+
+# M8 领域冲突类错误映射为 409，其余参数类错误保持 400
+FEEDBACK_CONFLICT_ERRORS = (
+    OrderConsumptionConfirmedError,
+    StaleRevisionConflict,
+    UnknownConsumptionLineError,
+    RecommendationSnapshotMissingError,
 )
 
 
@@ -98,10 +116,12 @@ class KitRecallRequestHandler(BaseHTTPRequestHandler):
 
     def _handle_post_dispatch(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         packer = str(body.get("packer_name") or "api_packer")
+        batch_id = body.get("batch_id")
         if isinstance(body.get("orders"), list):
             result = self.server.workflow.process_order_records(
                 body["orders"],
                 packer_name=packer,
+                batch_id=str(batch_id) if batch_id else None,
             )
             return HTTPStatus.OK, result
         if isinstance(body.get("order"), dict):
@@ -114,8 +134,41 @@ class KitRecallRequestHandler(BaseHTTPRequestHandler):
             return HTTPStatus.OK, self.server.workflow.plan_single_order(
                 batch.accepted[0],
                 packer_name=packer,
+                batch_id=str(batch_id) if batch_id else None,
             )
         raise ValueError("PROVIDE_ORDER_OR_ORDERS_PAYLOAD")
+
+    def _handle_post_consumption(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        events = body.get("events")
+        if not isinstance(events, list) or not events:
+            raise ValueError("EVENTS_FIELD_MUST_BE_NON_EMPTY_LIST")
+        confirm = bool(body.get("confirm_order", True))
+        return HTTPStatus.OK, self.server.workflow.report_consumption_events(
+            events, confirm_order=confirm
+        )
+
+    def _handle_post_align_vouchers(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        order_id = body.get("order_id")
+        sku_codes = body.get("sku_codes")
+        if not order_id or not isinstance(sku_codes, list) or not sku_codes:
+            raise ValueError("ORDER_ID_AND_NON_EMPTY_SKU_CODES_REQUIRED")
+        return HTTPStatus.OK, self.server.workflow.align_consumption_vouchers(
+            str(order_id), [str(item) for item in sku_codes]
+        )
+
+    def _handle_get_consumption(self, params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        order_id = params.get("order_id", [None])[0]
+        return HTTPStatus.OK, self.server.workflow.consumption_feedback_overview(
+            order_id=order_id
+        )
+
+    def _handle_get_history_versions(self, _params: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        workflow = self.server.workflow
+        versions = [item.to_dict() for item in workflow.feedback.list_versions()]
+        return HTTPStatus.OK, {
+            "current_version_no": workflow.feedback.latest_version().version_no,
+            "versions": versions,
+        }
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -126,6 +179,8 @@ class KitRecallRequestHandler(BaseHTTPRequestHandler):
             "/routes": self._handle_get_routes,
             "/v1/bans": self._handle_get_bans,
             "/v1/ledger": self._handle_get_ledger,
+            "/v1/consumption": self._handle_get_consumption,
+            "/v1/history-versions": self._handle_get_history_versions,
         }
         handler = get_table.get(route)
         if handler is None:
@@ -134,6 +189,8 @@ class KitRecallRequestHandler(BaseHTTPRequestHandler):
         try:
             status, payload = handler(params)
             self._write_json(status, payload)
+        except FEEDBACK_CONFLICT_ERRORS as exc:
+            self._write_json(HTTPStatus.CONFLICT, {"error": str(exc)})
         except Exception as exc:
             self._write_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
 
@@ -143,6 +200,8 @@ class KitRecallRequestHandler(BaseHTTPRequestHandler):
         post_table: dict[str, Callable[[dict[str, Any]], tuple[int, dict[str, Any]]]] = {
             "/v1/bans": self._handle_post_bans,
             "/v1/dispatch": self._handle_post_dispatch,
+            "/v1/consumption": self._handle_post_consumption,
+            "/v1/consumption/align-vouchers": self._handle_post_align_vouchers,
         }
         handler = post_table.get(route)
         if handler is None:
@@ -152,6 +211,8 @@ class KitRecallRequestHandler(BaseHTTPRequestHandler):
             body = self._parse_body()
             status, payload = handler(body)
             self._write_json(status, payload)
+        except FEEDBACK_CONFLICT_ERRORS as exc:
+            self._write_json(HTTPStatus.CONFLICT, {"error": str(exc)})
         except (ValueError, KeyError, json.JSONDecodeError) as exc:
             self._write_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except Exception as exc:

@@ -42,6 +42,21 @@ M1 surgery_order_intake ──┬──▶ M2 implant_spec_recall ──┐
 - SQLite 开启 `PRAGMA journal_mode=WAL` 与 `synchronous=NORMAL`，表 `sterile_dispatches` 通过 `ban_snapshot_hash` 关联当时停售规则快照。
 - 凭证文件通过临时文件写入、`fsync` 后 `os.replace` 原子落盘至 `export_dir`，并记录 canonical JSON 的 SHA-256；`verify_receipt` 可检出文件缺失或任何字节篡改。
 
+### 3.5 耗用回传闭环与版本化历史召回（M8 `ConsumptionFeedbackService`）
+- **推荐顺位固化**：排台备包入口（融合裁决后）将当次实际展示的 SKU 与位次写入 `recommendation_snapshots`，每申请单一条且不可变，重复进入只回放原快照；快照同时记录该单使用的历史版本号与停售快照哈希。
+- **批次版本钉选**：排台批次开始时在 `recall_batch_pins` 钉选当前最新历史版本；批次内全部单据基于同一版 `CaseHistoryRecallEngine` 召回。排台批次与术后耗用补报并发时，补报产生的新版本只影响后续批次，不改变在途批次的召回口径。
+- **耗用事件模型**：`consumption_event_journal` 仅追加，`event_id` 为幂等键（重复投递回放首次裁决）；`consumption_lines` 按 `(order_id, sku_code, revision)` 保留全部修订，更正以新修订追加，旧修订永不就地覆盖。
+- **确认与迟到保护**：`REPORT` 事件在单据确认后，对已存在耗材行的迟到旧上报抛出 `ORDER_CONSUMPTION_CONFIRMED`（HTTP 409）；全新耗材行（术后加领补报）仍允许补录。`CORRECTION` 必须携带 `expected_revision`，乐观并发号不匹配返回 `STALE_REVISION`。
+- **召回准入裁决矩阵**（`adjudicate_recall_eligibility`）：
+  - 凭证已对齐：直接 `ADMITTED`；展示过计推荐命中，从未展示的准入但不计命中。
+  - 凭证未对齐 + 加领件（`ADD_ON_REQUISITION`）+ 当次推荐展示过：临时 `ADMITTED`（`ADD_ON_DISPLAYED_PROVISIONAL`），计推荐命中。
+  - 凭证未对齐 + 加领件 + 从未展示：`HELD`，等凭证补齐。
+  - 凭证未对齐 + 原发包（`ORIGINAL_PACK`）：`HELD`，等原发包凭证对齐。
+  - 未展示过的耗材在任何路径下都不计推荐命中；其进入召回时使用合成位次 `NON_DISPLAYED_SYNTHETIC_RANK`，仅参与共现学习。
+- **凭证补齐再裁决**：`VOUCHER_ALIGNMENT` 事件对挂起行重跑裁决，满足条件转 `ADMITTED` 并推进历史版本；已对齐行重复对齐为无操作，不新增修订。
+- **不可变历史版本**：准入集合每次实际变化（新准入、挂起转准入、更正移除/改量）都在 `history_versions` 追加全量案例快照（基线案例 + 反馈案例），附 `version_hash`；旧版本永不就地修改，任意版本均可重建 M4 引擎，版本链可完整审计。
+- **指标口径**：`FeedbackMetrics` 区分 `recommendation_hits`、`admitted_displayed_lines` 与 `admitted_non_displayed_lines`；推荐命中率 = 命中数 / 展示过且准入的行数，未展示准入行不进入命中分母。
+
 ## 4. 配置文件说明
 
 - `configs/ban_policy.json`：定义 `policy_version`、`default_shelf_buffer_days`、`priority_tiers` 与 `strict_overlap_reject`。
@@ -52,4 +67,5 @@ M1 surgery_order_intake ──┬──▶ M2 implant_spec_recall ──┐
 - `sample_data/implant_catalog.json`：包含股骨远端、胫骨平台与腰椎耗材，覆盖前导零编码（如 `008412`、`008490`、`000931`、`000990`）。
 - `sample_data/license_bans_2026.json`：对 `008490` 同时存在高/低优先级停售规则与时间窗重叠案例。
 - `sample_data/surgical_cases_history.jsonl`：历史跟台记录与展示位次 `display_ranks`。
+- `sample_data/consumption_events_sample.jsonl`：术后耗用回传样例，覆盖原发包已对齐准入、加领件未对齐临时准入/挂起与原发包凭证待补挂起。
 - `sample_data/orthopedic_orders_mixed.csv`：混合 6 条申请单——`004201`~`004203` 为正常单（`004201` 触发停售拦截 `008490`），`004204` 为颅底 OOD 单触发拒识，`004205`（非法日期）与 `004206`（缺部位与非法维度）进入脏单隔离。

@@ -189,6 +189,283 @@ class TestE2EWorkflow(unittest.TestCase):
         self.assertEqual(res["spec_evaluation"]["empty_positive_orders"], 1)
         self.assertGreater(res["spec_evaluation"]["macro_recall_at_k"], 0.9)
 
+    def test_e2e_m8_consumption_feedback_closed_loop_adjudication_and_next_order_recall(self) -> None:
+        # 第一批排台：钉选 version 0，推荐顺位固化
+        rows = self.workflow.intake.load_csv_rows(SAMPLE_DIR / "orthopedic_orders_mixed.csv")
+        first_batch = self.workflow.process_order_records(rows, batch_id="BATCH-M8-1")
+        self.assertEqual(first_batch["history_pin"]["pinned_version_no"], 0)
+        order_001 = first_batch["dispatches"][0]
+        self.assertEqual(order_001["order_id"], "004201")
+        displayed = list(order_001["display_ranks"].keys())
+        self.assertTrue(displayed)
+
+        # 原发包凭证已对齐：准入且计推荐命中，产生 version 1
+        aligned_sku = displayed[0]
+        r1 = self.workflow.report_consumption_events([
+            {
+                "event_id": "M8-E1",
+                "order_id": "004201",
+                "sku_code": aligned_sku,
+                "source_type": "ORIGINAL_PACK",
+                "voucher_aligned": True,
+            }
+        ])
+        self.assertEqual(r1["results"][0]["decision"], "ADMITTED")
+        self.assertTrue(r1["results"][0]["is_recommendation_hit"])
+        self.assertEqual(r1["latest_version"]["version_no"], 1)
+
+        # 加领件先签耗用、原发包凭证未对齐：展示过先准入，未展示挂起
+        add_on_displayed = displayed[1]
+        r2 = self.workflow.report_consumption_events([
+            {
+                "event_id": "M8-E2",
+                "order_id": "004201",
+                "sku_code": add_on_displayed,
+                "source_type": "ADD_ON_REQUISITION",
+                "voucher_aligned": False,
+            },
+            {
+                "event_id": "M8-E3",
+                "order_id": "004201",
+                "sku_code": "009876",
+                "source_type": "ADD_ON_REQUISITION",
+                "voucher_aligned": False,
+            },
+        ])
+        self.assertEqual(r2["results"][0]["decision_reason"], "ADD_ON_DISPLAYED_PROVISIONAL")
+        self.assertEqual(r2["results"][1]["decision"], "HELD")
+
+        # 确认后迟到旧上报不得覆盖
+        from surgical_kit_recall.consumption_feedback import OrderConsumptionConfirmedError
+
+        with self.assertRaises(OrderConsumptionConfirmedError):
+            self.workflow.report_consumption_events([
+                {
+                    "event_id": "M8-E4-LATE",
+                    "order_id": "004201",
+                    "sku_code": aligned_sku,
+                    "source_type": "ORIGINAL_PACK",
+                    "voucher_aligned": True,
+                }
+            ])
+
+        # 凭证补齐：挂起行转准入但永远不计推荐命中
+        align_res = self.workflow.align_consumption_vouchers("004201", ["009876"])
+        self.assertEqual(align_res["results"][0]["decision"], "ADMITTED")
+        self.assertFalse(align_res["results"][0]["is_recommendation_hit"])
+        metrics = align_res["metrics"]
+        self.assertGreaterEqual(metrics["admitted_non_displayed_lines"], 1)
+        self.assertEqual(
+            metrics["recommendation_hits"], metrics["admitted_displayed_lines"]
+        )
+
+        # 版本链不可变，旧版本仍可重建；下一单召回使用新版本
+        versions = self.workflow.feedback.list_versions()
+        self.assertEqual(versions[0].version_no, 0)
+        old_engine = self.workflow.feedback.build_recall_engine(0)
+        self.assertEqual(len(old_engine.cases), 6)  # 仅基线 6 个案例
+        next_batch = self.workflow.process_order_records(rows[:1], batch_id="BATCH-M8-2")
+        self.assertGreater(
+            next_batch["history_pin"]["pinned_version_no"],
+            first_batch["history_pin"]["pinned_version_no"],
+        )
+        # 第一批钉选保持不变（批次同版历史）
+        self.assertEqual(
+            self.workflow.feedback.get_batch_pin("BATCH-M8-1").pinned_version_no, 0
+        )
+
+    def test_e2e_m8_batch_pin_isolates_concurrent_consumption_backfill(self) -> None:
+        rows = self.workflow.intake.load_csv_rows(SAMPLE_DIR / "orthopedic_orders_mixed.csv")
+        intake_batch = self.workflow.intake.intake_records(rows)
+        orders = intake_batch.accepted
+        pin = self.workflow.feedback.pin_batch(
+            "BATCH-CONC", order_ids=[item.order_id for item in orders]
+        )
+        self.assertEqual(pin.pinned_version_no, 0)
+
+        # 批次执行途中，术后耗用补报把历史推进到新版本
+        first_order = orders[0]
+        plan_holder = self.workflow.plan_single_order(first_order, batch_id="BATCH-CONC")
+        snapshot = plan_holder["recommendation_snapshot"]
+        self.assertEqual(snapshot["history_version_no"], 0)
+        sku = snapshot["displayed_skus"][0]
+        self.workflow.report_consumption_events([
+            {
+                "event_id": "CONC-E1",
+                "order_id": first_order.order_id,
+                "sku_code": sku,
+                "voucher_aligned": True,
+            }
+        ])
+        self.assertGreater(self.workflow.feedback.latest_version().version_no, 0)
+
+        # 批次剩余单据仍钉在 version 0
+        for later_order in orders[1:]:
+            single = self.workflow.plan_single_order(later_order, batch_id="BATCH-CONC")
+            self.assertEqual(
+                single["recommendation_snapshot"]["history_version_no"], 0
+            )
+        self.assertEqual(
+            self.workflow.feedback.get_batch_pin("BATCH-CONC").pinned_version_no, 0
+        )
+
+    def test_e2e_m8_http_consumption_endpoints_and_conflict_status(self) -> None:
+        httpd = KitRecallHTTPServer(("127.0.0.1", 0), self.workflow)
+        port = httpd.server_address[1]
+        worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+        worker.start()
+        try:
+            base = f"http://127.0.0.1:{port}"
+            # 先排台产生推荐快照
+            order_payload = {
+                "packer_name": "http_packer",
+                "batch_id": "BATCH-HTTP-M8",
+                "order": {
+                    "order_id": "004801",
+                    "surgery_date": "2026-12-03",
+                    "hospital_code": "00105",
+                    "anatomy": "distal_femur",
+                    "approach": "lateral",
+                    "requested_sku": "008412",
+                    "requested_license": "000931",
+                    "target_diameter_mm": "4.5",
+                    "target_length_mm": "216.0",
+                    "quantity": "1",
+                    "clinical_note": "股骨远端锁定板跟台",
+                },
+            }
+            req = urllib.request.Request(
+                f"{base}/v1/dispatch",
+                data=json.dumps(order_payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                dispatched = json.loads(resp.read().decode("utf-8"))
+            sku = dispatched["recommendation_snapshot"]["displayed_skus"][0]
+
+            consume_req = urllib.request.Request(
+                f"{base}/v1/consumption",
+                data=json.dumps({
+                    "events": [
+                        {
+                            "event_id": "HTTP-E1",
+                            "order_id": "004801",
+                            "sku_code": sku,
+                            "source_type": "ORIGINAL_PACK",
+                            "voucher_aligned": True,
+                        }
+                    ]
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(consume_req, timeout=3) as resp:
+                consumed = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(consumed["results"][0]["decision"], "ADMITTED")
+
+            # 迟到旧上报 -> 409 CONFLICT
+            late_req = urllib.request.Request(
+                f"{base}/v1/consumption",
+                data=json.dumps({
+                    "events": [
+                        {
+                            "event_id": "HTTP-E2-LATE",
+                            "order_id": "004801",
+                            "sku_code": sku,
+                            "source_type": "ORIGINAL_PACK",
+                            "voucher_aligned": True,
+                        }
+                    ]
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(late_req, timeout=3)
+                self.fail("late consumption report should be rejected with 409")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 409)
+                body = json.loads(exc.read().decode("utf-8"))
+                self.assertIn("ORDER_CONSUMPTION_CONFIRMED", body["error"])
+
+            with urllib.request.urlopen(f"{base}/v1/history-versions", timeout=3) as resp:
+                versions_doc = json.loads(resp.read().decode("utf-8"))
+            self.assertGreaterEqual(versions_doc["current_version_no"], 1)
+
+            with urllib.request.urlopen(
+                f"{base}/v1/consumption?order_id=004801", timeout=3
+            ) as resp:
+                overview = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(overview["metrics"]["admitted_lines"], 1)
+            self.assertEqual(overview["consumption_lines"][0]["sku_code"], sku)
+
+            with urllib.request.urlopen(f"{base}/routes", timeout=3) as resp:
+                routes = json.loads(resp.read().decode("utf-8"))
+            route_paths = {item["path"] for item in routes["endpoints"]}
+            self.assertIn("/v1/consumption", route_paths)
+            self.assertIn("/v1/history-versions", route_paths)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            worker.join(timeout=3)
+
+    def test_e2e_m8_cli_report_consumption_and_feedback_overview(self) -> None:
+        # 先排台
+        plan_buf = io.StringIO()
+        with redirect_stdout(plan_buf):
+            code = cli_main(
+                [
+                    "--vault-db", str(self.vault_db),
+                    "--export-dir", str(self.export_dir),
+                    "--data-dir", str(SAMPLE_DIR),
+                    "--ban-policy", str(CONFIG_DIR / "ban_policy.json"),
+                    "--fusion-cfg", str(CONFIG_DIR / "fusion_calibration.json"),
+                    "plan-kit",
+                    "--csv", str(SAMPLE_DIR / "orthopedic_orders_mixed.csv"),
+                ]
+            )
+        self.assertEqual(code, 0)
+
+        report_buf = io.StringIO()
+        with redirect_stdout(report_buf):
+            code = cli_main(
+                [
+                    "--vault-db", str(self.vault_db),
+                    "--export-dir", str(self.export_dir),
+                    "--data-dir", str(SAMPLE_DIR),
+                    "--ban-policy", str(CONFIG_DIR / "ban_policy.json"),
+                    "--fusion-cfg", str(CONFIG_DIR / "fusion_calibration.json"),
+                    "report-consumption",
+                    "--jsonl", str(SAMPLE_DIR / "consumption_events_sample.jsonl"),
+                ]
+            )
+        self.assertEqual(code, 0)
+        report_doc = json.loads(report_buf.getvalue())
+        decisions = {item["event_id"]: item["decision"] for item in report_doc["results"]}
+        self.assertEqual(decisions["CE-2026-0001"], "ADMITTED")
+        # 008420 原发包凭证未对齐 -> HELD
+        self.assertEqual(decisions["CE-2026-0003"], "HELD")
+
+        overview_buf = io.StringIO()
+        with redirect_stdout(overview_buf):
+            code = cli_main(
+                [
+                    "--vault-db", str(self.vault_db),
+                    "--export-dir", str(self.export_dir),
+                    "--data-dir", str(SAMPLE_DIR),
+                    "--ban-policy", str(CONFIG_DIR / "ban_policy.json"),
+                    "--fusion-cfg", str(CONFIG_DIR / "fusion_calibration.json"),
+                    "feedback-overview",
+                    "--order-id", "004201",
+                ]
+            )
+        self.assertEqual(code, 0)
+        overview = json.loads(overview_buf.getvalue())
+        self.assertGreaterEqual(overview["metrics"]["admitted_lines"], 2)
+        self.assertEqual(overview["metrics"]["held_lines"], 1)
+        self.assertTrue(overview["versions"])
+
 
 if __name__ == "__main__":
     unittest.main()

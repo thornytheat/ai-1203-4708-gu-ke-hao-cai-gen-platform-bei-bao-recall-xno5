@@ -47,6 +47,99 @@ ON sterile_dispatches(order_id, dispatched_utc);
 
 CREATE INDEX IF NOT EXISTS idx_dispatches_ban_hash
 ON sterile_dispatches(ban_snapshot_hash);
+
+-- M8 排台备包入口固化的当次推荐顺位（每申请单一条，不可变）
+CREATE TABLE IF NOT EXISTS recommendation_snapshots (
+    snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    batch_id TEXT NOT NULL,
+    order_id TEXT NOT NULL UNIQUE,
+    hospital_code TEXT NOT NULL,
+    surgery_date TEXT NOT NULL,
+    anatomy TEXT NOT NULL,
+    approach TEXT NOT NULL,
+    requested_sku TEXT NOT NULL,
+    history_version_no INTEGER NOT NULL,
+    ban_snapshot_hash TEXT NOT NULL,
+    fusion_config_digest TEXT NOT NULL,
+    displayed_skus_json TEXT NOT NULL,
+    display_ranks_json TEXT NOT NULL,
+    created_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_reco_snapshots_batch
+ON recommendation_snapshots(batch_id);
+
+-- M8 耗用回传事件流水（仅追加，event_id 幂等键）
+CREATE TABLE IF NOT EXISTS consumption_event_journal (
+    event_id TEXT PRIMARY KEY,
+    order_id TEXT NOT NULL,
+    sku_code TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    quantity INTEGER,
+    used INTEGER,
+    voucher_aligned INTEGER NOT NULL,
+    expected_revision INTEGER,
+    new_revision INTEGER NOT NULL,
+    decision TEXT NOT NULL,
+    decision_reason TEXT NOT NULL,
+    was_displayed INTEGER NOT NULL,
+    is_recommendation_hit INTEGER NOT NULL,
+    history_version_after INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    recorded_utc TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_consumption_journal_order
+ON consumption_event_journal(order_id, sku_code);
+
+-- M8 耗用行最新态（更正以新 revision 追加，旧 revision 保留审计）
+CREATE TABLE IF NOT EXISTS consumption_lines (
+    order_id TEXT NOT NULL,
+    sku_code TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    source_type TEXT NOT NULL,
+    quantity INTEGER NOT NULL,
+    used INTEGER NOT NULL,
+    voucher_aligned INTEGER NOT NULL,
+    display_rank INTEGER,
+    was_displayed INTEGER NOT NULL,
+    recall_status TEXT NOT NULL,
+    is_recommendation_hit INTEGER NOT NULL,
+    hold_reason TEXT NOT NULL,
+    admitted_version INTEGER,
+    last_event_id TEXT NOT NULL,
+    updated_utc TEXT NOT NULL,
+    PRIMARY KEY (order_id, sku_code, revision)
+);
+
+-- M8 不可变历史版本（append-only，版本内容全量快照，保证任意旧版本可重建召回引擎）
+CREATE TABLE IF NOT EXISTS history_versions (
+    version_no INTEGER PRIMARY KEY,
+    parent_version_no INTEGER NOT NULL,
+    trigger_event_id TEXT,
+    cases_json TEXT NOT NULL,
+    case_count INTEGER NOT NULL,
+    version_hash TEXT NOT NULL,
+    created_utc TEXT NOT NULL
+);
+
+-- M8 排台批次对历史版本的钉选（批次内全部单据共用同一版历史）
+CREATE TABLE IF NOT EXISTS recall_batch_pins (
+    batch_id TEXT PRIMARY KEY,
+    pinned_version_no INTEGER NOT NULL,
+    pinned_version_hash TEXT NOT NULL,
+    order_ids_json TEXT NOT NULL,
+    created_utc TEXT NOT NULL
+);
+
+-- M8 单据耗用确认态（确认后迟到的旧耗用上报不得覆盖）
+CREATE TABLE IF NOT EXISTS order_consumption_confirmations (
+    order_id TEXT PRIMARY KEY,
+    confirmed INTEGER NOT NULL,
+    via_event_id TEXT NOT NULL,
+    confirmed_utc TEXT NOT NULL
+);
 """
 
 

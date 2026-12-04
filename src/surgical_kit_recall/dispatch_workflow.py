@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from surgical_kit_recall.case_history_recall import CaseHistoryRecallEngine
+from surgical_kit_recall.consumption_feedback import ConsumptionFeedbackService
 from surgical_kit_recall.implant_spec_recall import (
     ImplantSpecRecallEngine,
     evaluate_spec_recall_batch,
@@ -24,6 +25,19 @@ def _read_json_file(file_path: str | Path, default_value: Any) -> Any:
     if target.is_file():
         return json.loads(target.read_text(encoding="utf-8"))
     return default_value
+
+
+def _read_jsonl_cases(file_path: str | Path) -> list[dict[str, Any]]:
+    target = Path(file_path)
+    if not target.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    with target.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            stripped = line.strip()
+            if stripped:
+                records.append(json.loads(stripped))
+    return records
 
 
 class SurgicalKitWorkflow:
@@ -46,20 +60,21 @@ class SurgicalKitWorkflow:
             _read_json_file(fusion_cfg_path, {}) if fusion_cfg_path else {}
         )
         self.catalog_items: list[dict[str, Any]] = list(_read_json_file(catalog_path, []))
+        baseline_cases = _read_jsonl_cases(history_path)
+        ips_gamma = float(self.fusion_cfg.get("history_ips_gamma", 0.85))
 
         self.vault = SterileVault(vault_db)
         self.intake = SurgeryOrderIntakeService()
         self.ban_enforcer = LicenseBanEnforcer(self.vault, self.ban_policy)
         self.spec_recall = ImplantSpecRecallEngine(self.catalog_items)
         self.compat_graph = TrayCompatGraphService(self.catalog_items, self.ban_enforcer)
-        self.history_recall = (
-            CaseHistoryRecallEngine.from_jsonl(
-                history_path,
-                ips_gamma=float(self.fusion_cfg.get("history_ips_gamma", 0.85)),
-            )
-            if Path(history_path).is_file()
-            else CaseHistoryRecallEngine([], ips_gamma=0.85)
+        # M8 闭环反馈服务持有版本化历史；M4 引擎始终由其按钉选版本重建，保证批次同版
+        self.feedback = ConsumptionFeedbackService(
+            self.vault,
+            baseline_cases=baseline_cases,
+            ips_gamma=ips_gamma,
         )
+        self.history_recall = self.feedback.build_recall_engine()
         self.rank_fuser = KitRankFuser(
             catalog_items=self.catalog_items,
             ban_enforcer=self.ban_enforcer,
@@ -114,12 +129,20 @@ class SurgicalKitWorkflow:
         order: SurgicalOrder,
         packer_name: str = "center_packer",
         persist_receipt: bool = True,
+        batch_id: str | None = None,
     ) -> dict[str, Any]:
-        """对单条合法申请单执行三路召回、停售强拦截、融合校准并持久化无菌配包凭证。"""
+        """对单条合法申请单执行三路召回、停售强拦截、融合校准并持久化无菌配包凭证。
+
+        单条排台同样钉选当前历史版本，并在备包入口固化当次推荐顺位（M8）。
+        """
         snapshot = self.current_ban_snapshot()
+        resolved_batch_id = batch_id or f"BATCH-SO-{uuid.uuid4().hex[:12].upper()}"
+        pin = self.feedback.pin_batch(resolved_batch_id, order_ids=[order.order_id])
+        history_engine = self.feedback.build_recall_engine(pin.pinned_version_no)
+
         spec_resp = self.spec_recall.recall(order)
         compat_resp = self.compat_graph.recall_compatible(order, snapshot, self.fusion_cfg)
-        history_resp = self.history_recall.recall_single(order)
+        history_resp = history_engine.recall_single(order)
 
         plan = self.rank_fuser.fuse_and_enforce(
             order=order,
@@ -128,6 +151,12 @@ class SurgicalKitWorkflow:
             history_resp=history_resp,
             ban_snapshot=snapshot,
         )
+        recommendation = self.feedback.record_recommendation_snapshot(
+            order=order,
+            plan=plan,
+            batch_id=resolved_batch_id,
+            pinned_version_no=pin.pinned_version_no,
+        )
         dispatch_entry = (
             self.dispatch_log.record_dispatch(plan, snapshot, packer_name=packer_name)
             if persist_receipt
@@ -135,6 +164,9 @@ class SurgicalKitWorkflow:
         )
         return {
             "order": order.to_dict(),
+            "batch_id": resolved_batch_id,
+            "history_pin": pin.to_dict(),
+            "recommendation_snapshot": recommendation.to_dict(),
             "channels": {
                 "spec": spec_resp.to_dict(),
                 "compat": compat_resp.to_dict(),
@@ -149,12 +181,23 @@ class SurgicalKitWorkflow:
         raw_records: Sequence[dict[str, Any]],
         packer_name: str = "center_packer",
         ground_truth_skus: Mapping[str, Sequence[str]] | None = None,
+        batch_id: str | None = None,
     ) -> dict[str, Any]:
-        """批量接单（含前导零保形与脏单隔离）、批不变历史召回、融合拦截与配包留痕。"""
+        """批量接单（含前导零保形与脏单隔离）、批不变历史召回、融合拦截与配包留痕。
+
+        批次开始即钉选当前历史版本：排台批次与耗用补报并发时，本批全部单据
+        仍基于同一版历史召回，补报产生的新版本只影响后续批次（M8）。
+        """
         intake_batch = self.intake.intake_records(raw_records)
         snapshot = self.current_ban_snapshot()
 
-        history_batch = self.history_recall.recall_batch(intake_batch.accepted)
+        resolved_batch_id = batch_id or f"BATCH-{uuid.uuid4().hex[:12].upper()}"
+        order_ids = [order.order_id for order in intake_batch.accepted]
+        pin = self.feedback.pin_batch(resolved_batch_id, order_ids=order_ids)
+        pinned_engine = self.feedback.build_recall_engine(pin.pinned_version_no)
+        self.history_recall = pinned_engine
+
+        history_batch = pinned_engine.recall_batch(intake_batch.accepted)
         spec_responses = []
         dispatched_plans: list[dict[str, Any]] = []
 
@@ -169,6 +212,12 @@ class SurgicalKitWorkflow:
                 history_resp=hist_resp,
                 ban_snapshot=snapshot,
             )
+            recommendation = self.feedback.record_recommendation_snapshot(
+                order=order,
+                plan=plan,
+                batch_id=resolved_batch_id,
+                pinned_version_no=pin.pinned_version_no,
+            )
             entry = self.dispatch_log.record_dispatch(plan, snapshot, packer_name=packer_name)
             dispatched_plans.append(
                 {
@@ -178,6 +227,8 @@ class SurgicalKitWorkflow:
                     "ood_rejected": plan.ood_rejected,
                     "approved_skus": [item.sku_code for item in plan.approved_items],
                     "blocked_skus": [item.sku_code for item in plan.blocked_items],
+                    "display_ranks": dict(recommendation.display_ranks),
+                    "history_version_no": pin.pinned_version_no,
                     "dispatch_id": entry.dispatch_id,
                     "receipt_path": entry.receipt_path,
                     "ban_snapshot_hash": plan.ban_snapshot_hash,
@@ -190,12 +241,15 @@ class SurgicalKitWorkflow:
             else None
         )
         return {
+            "batch_id": resolved_batch_id,
+            "history_pin": pin.to_dict(),
             "intake": intake_batch.to_dict(),
             "ban_snapshot": snapshot.to_summary(),
             "history_batch_meta": {
                 "batch_size": history_batch.batch_size,
                 "padded_feature_width": history_batch.padded_feature_width,
                 "empty_order_count": history_batch.empty_order_count,
+                "pinned_history_version": pin.pinned_version_no,
             },
             "dispatches": dispatched_plans,
             "spec_evaluation": eval_summary,
@@ -206,15 +260,74 @@ class SurgicalKitWorkflow:
         self,
         csv_path: str | Path,
         packer_name: str = "center_packer",
+        batch_id: str | None = None,
     ) -> dict[str, Any]:
         """从 CSV 读取手术排台单并执行全流程配包处理。"""
         rows = self.intake.load_csv_rows(csv_path)
-        return self.process_order_records(rows, packer_name=packer_name)
+        return self.process_order_records(rows, packer_name=packer_name, batch_id=batch_id)
+
+    # ------------------------------------------------------------ M8 耗用闭环
+
+    def report_consumption_events(
+        self,
+        events: Sequence[Mapping[str, Any]],
+        confirm_order: bool = True,
+    ) -> dict[str, Any]:
+        """批量回传术后耗用事件（自动补全幂等键），逐条返回 ADMITTED/HELD/VOIDED 裁决。"""
+        from surgical_kit_recall.consumption_feedback import ConsumptionEvent
+
+        results = []
+        for index, raw in enumerate(events):
+            event_id = str(raw.get("event_id") or f"EVT-{uuid.uuid4().hex[:12]}-{index}")
+            event = ConsumptionEvent(
+                event_id=event_id,
+                order_id=str(raw["order_id"]).strip(),
+                sku_code=str(raw["sku_code"]).strip(),
+                event_type=str(raw.get("event_type", "REPORT")),
+                source_type=str(raw.get("source_type", "ORIGINAL_PACK")),
+                quantity=int(raw.get("quantity", 1)),
+                used=bool(raw.get("used", True)),
+                voucher_aligned=bool(raw.get("voucher_aligned", False)),
+                expected_revision=raw.get("expected_revision"),
+            )
+            result = self.feedback.report_consumption(event, confirm_order=confirm_order)
+            results.append(result.to_dict())
+        return {
+            "results": results,
+            "metrics": self.feedback.feedback_metrics().to_dict(),
+            "latest_version": self.feedback.latest_version().to_dict(),
+        }
+
+    def align_consumption_vouchers(
+        self,
+        order_id: str,
+        sku_codes: Sequence[str],
+    ) -> dict[str, Any]:
+        """凭证补齐后对挂起耗用行重新裁决，满足条件即准入并推进历史版本。"""
+        results = self.feedback.align_vouchers(order_id, sku_codes)
+        return {
+            "results": [item.to_dict() for item in results],
+            "metrics": self.feedback.feedback_metrics().to_dict(),
+            "latest_version": self.feedback.latest_version().to_dict(),
+        }
+
+    def consumption_feedback_overview(self, order_id: str | None = None) -> dict[str, Any]:
+        """查看耗用行最新态、事件流水、历史版本链与命中指标。"""
+        return {
+            "metrics": self.feedback.feedback_metrics().to_dict(),
+            "versions": [version.to_dict() for version in self.feedback.list_versions()],
+            "consumption_lines": [
+                line.to_dict()
+                for line in self.feedback.list_consumption_lines(order_id=order_id)
+            ],
+            "event_journal": self.feedback.list_event_journal(order_id=order_id),
+        }
 
     def runtime_probe(self) -> dict[str, Any]:
         """返回服务运行状态探针，含 WAL 模式、停售快照哈希与台账统计。"""
         snap = self.current_ban_snapshot()
         audit = self.dispatch_log.audit_ledger()
+        history_version = self.feedback.latest_version()
         return {
             "status": "healthy",
             "sqlite_journal": self.vault.journal_mode(),
@@ -223,6 +336,8 @@ class SurgicalKitWorkflow:
             "ban_policy_version": snap.policy_version,
             "ban_rule_count": len(snap.rules),
             "fusion_config_digest": self.rank_fuser.config_digest,
+            "current_history_version": history_version.version_no,
+            "current_history_case_count": history_version.case_count,
             "total_dispatches": audit.total_dispatches,
             "broken_receipts": audit.broken_receipts,
         }

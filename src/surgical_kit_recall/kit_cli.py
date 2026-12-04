@@ -62,6 +62,21 @@ def create_cli_parser() -> argparse.ArgumentParser:
     audit = subparsers.add_parser("audit-ledger", help="审计历史配包台账与磁盘原子 JSON 凭证完整性")
     audit.add_argument("--limit", type=int, default=20, help="返回最近配包条数")
 
+    consume = subparsers.add_parser("report-consumption", help="回传术后耗用 JSONL 事件并输出召回准入裁决")
+    consume.add_argument("--jsonl", required=True, help="耗用事件 JSONL（每行含 order_id/sku_code 等字段）")
+    consume.add_argument(
+        "--no-confirm",
+        action="store_true",
+        help="仅记录事件不确认单据（便于分多轮回传后统一确认）",
+    )
+
+    align = subparsers.add_parser("align-vouchers", help="凭证补齐后重新裁决挂起耗用行")
+    align.add_argument("--order-id", required=True, help="手术申请单号（字符串保形）")
+    align.add_argument("--skus", required=True, help="逗号分隔的耗材编码列表")
+
+    feedback = subparsers.add_parser("feedback-overview", help="查看耗用裁决、事件流水、历史版本链与命中指标")
+    feedback.add_argument("--order-id", default="", help="可选：仅查看指定申请单")
+
     walk = subparsers.add_parser("walkthrough", help="一键运行正常单+前导零+停售拦截+OOD拒识+脏单隔离完整演示")
     walk.add_argument("--packer", default="lead_packer_wang", help="演示配包员标识")
 
@@ -109,6 +124,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "audit": workflow.dispatch_log.audit_ledger().to_dict(),
                 "dispatches": [entry.to_dict() for entry in entries],
             }
+        )
+        return 0
+
+    if args.action == "report-consumption":
+        events: list[dict[str, Any]] = []
+        with Path(args.jsonl).open("r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if stripped:
+                    events.append(json.loads(stripped))
+        result = workflow.report_consumption_events(
+            events, confirm_order=not args.no_confirm
+        )
+        _print_json(result)
+        return 0
+
+    if args.action == "align-vouchers":
+        sku_codes = [item.strip() for item in args.skus.split(",") if item.strip()]
+        _print_json(workflow.align_consumption_vouchers(args.order_id, sku_codes))
+        return 0
+
+    if args.action == "feedback-overview":
+        _print_json(
+            workflow.consumption_feedback_overview(
+                order_id=args.order_id or None
+            )
         )
         return 0
 
