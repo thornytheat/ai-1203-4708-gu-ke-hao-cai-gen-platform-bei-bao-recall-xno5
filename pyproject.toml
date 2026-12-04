@@ -1,0 +1,13 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "surgical-kit-recall"
+version = "0.1.0"
+description = "Orthopedic surgical kit multi-channel recall fused with medical license ban enforcement and sterile dispatch auditing"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+surgical-kit-recall = "surgical_kit_recall.kit_cli:main"

@@ -1,0 +1,21 @@
+services:
+  surgical-kit-recall:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: surgical-kit-recall-api
+    ports:
+      - "18327:8000"
+    environment:
+      PYTHONPATH: /srv/surgical_kit/src
+      KIT_VAULT_DB: /srv/surgical_kit/var/sterile_dispatch.sqlite3
+      KIT_EXPORT_DIR: /srv/surgical_kit/var/dispatch_receipts
+      KIT_BAN_POLICY_PATH: /srv/surgical_kit/configs/ban_policy.json
+      KIT_FUSION_CFG_PATH: /srv/surgical_kit/configs/fusion_calibration.json
+      KIT_API_PORT: "8000"
+    volumes:
+      - kit_recall_state:/srv/surgical_kit/var
+    restart: unless-stopped
+
+volumes:
+  kit_recall_state:

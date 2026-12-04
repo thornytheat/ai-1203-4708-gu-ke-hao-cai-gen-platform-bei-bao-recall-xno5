@@ -1,0 +1,12 @@
+{
+  "policy_version": "ortho-ban-2026r2",
+  "default_shelf_buffer_days": 14,
+  "priority_tiers": {
+    "NMPA_RECALL_BAN": 100,
+    "LICENSE_EXPIRED_BAN": 90,
+    "STERILITY_LOT_HOLD": 75,
+    "HOSPITAL_TEMP_LIMIT": 50,
+    "EMERGENCY_WAIVER": 30
+  },
+  "strict_overlap_reject": false
+}

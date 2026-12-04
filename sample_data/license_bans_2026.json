@@ -1,0 +1,50 @@
+[
+  {
+    "rule_id": "BAN-NMPA-001",
+    "license_no": "000990",
+    "sku_code": "008490",
+    "action": "BLOCK",
+    "rule_kind": "NMPA_RECALL_BAN",
+    "priority": 100,
+    "effective_from": "2026-10-01",
+    "effective_to": "2027-10-01",
+    "version_tag": "rev-2026.10",
+    "reason": "国家局二级召回通告：碳纤加强板批次力学疲劳不达标，全面停售"
+  },
+  {
+    "rule_id": "WAIVE-EMERG-002",
+    "license_no": "000990",
+    "sku_code": "008490",
+    "action": "ALLOW_WITH_WARN",
+    "rule_kind": "EMERGENCY_WAIVER",
+    "priority": 30,
+    "effective_from": "2026-11-01",
+    "effective_to": "2026-12-31",
+    "version_tag": "rev-2026.11-waiver",
+    "reason": "院内急诊绿色通道申请（优先级低于国家局停售令，不得覆盖停售）"
+  },
+  {
+    "rule_id": "BAN-EXP-003",
+    "license_no": "000419",
+    "sku_code": "001211",
+    "action": "BLOCK",
+    "rule_kind": "LICENSE_EXPIRED_BAN",
+    "priority": 90,
+    "effective_from": "2026-11-15",
+    "effective_to": "2027-06-01",
+    "version_tag": "rev-2026.11",
+    "reason": "无菌包装效期已过安全缓冲期，禁止出库跟台"
+  },
+  {
+    "rule_id": "WARN-TEMP-004",
+    "license_no": "000931",
+    "sku_code": "008412",
+    "action": "ALLOW_WITH_WARN",
+    "rule_kind": "HOSPITAL_TEMP_LIMIT",
+    "priority": 50,
+    "effective_from": "2026-11-01",
+    "effective_to": "2026-12-31",
+    "version_tag": "rev-2026.11",
+    "reason": "高值耗材双人复核提示，允许正常配发"
+  }
+]

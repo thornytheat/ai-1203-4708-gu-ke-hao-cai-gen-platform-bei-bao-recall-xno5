@@ -1,0 +1,7 @@
+order_id,surgery_date,hospital_code,anatomy,approach,requested_sku,requested_license,target_diameter_mm,target_length_mm,quantity,clinical_note
+004201,2026-12-03,00105,distal_femur,lateral,008412,000931,4.5,216.0,1,股骨远端骨折微创锁定板跟台配包，备齐螺钉与导向套筒
+004202,2026-12-03,00105,proximal_tibia,anterolateral,001204,000410,3.5,148.0,1,胫骨平台外侧双排锁定板与排筏螺钉
+004203,2026-12-03,00208,lumbar_spine,posterior,005301,000701,6.0,45.0,4,腰椎后路椎弓根螺钉与预弯钛棒跟台
+004204,2026-12-03,00208,cranial_orbit,transnasal,009999,000999,1.2,12.0,1,罕见颅底未知规格实验植入体（触发OOD拒识）
+004205,2026-13-40,00105,distal_femur,lateral,008412,000931,4.5,216.0,1,手术日期非法应被脏单隔离
+004206,2026-12-03,00105,,lateral,008412,000931,-3.0,216.0,0,缺少解剖部位且数量与直径非法应被隔离

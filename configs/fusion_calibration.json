@@ -1,0 +1,16 @@
+{
+  "fusion_version": "kit-fuse-2026r1",
+  "rrf_k": 30.0,
+  "channel_weights": {
+    "spec": 0.45,
+    "compat": 0.30,
+    "history": 0.25
+  },
+  "compat_max_hops": 2,
+  "compat_hop_decay": 0.72,
+  "history_ips_gamma": 0.85,
+  "calibration_temperature": 1.6,
+  "ood_energy_threshold": -0.35,
+  "ood_min_channel_support": 0.18,
+  "top_k": 6
+}
